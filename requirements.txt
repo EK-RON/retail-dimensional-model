@@ -1,0 +1,10 @@
+# --- core --------------------------------------------------------------------
+duckdb>=1.0        # the warehouse itself: an embedded analytical database
+pandas>=2.2
+openpyxl>=3.1      # reads the source .xlsx extract
+requests>=2.31
+pyyaml>=6.0        # declarative test definitions
+tabulate>=0.9      # markdown rendering of generated reports
+
+# --- tests -------------------------------------------------------------------
+pytest>=8.0

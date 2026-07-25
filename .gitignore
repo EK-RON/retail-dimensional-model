@@ -1,0 +1,12 @@
+# Raw extracts and the built warehouse are reproducible artefacts, not source
+data/raw/*
+warehouse/*
+!data/**/.gitkeep
+!warehouse/.gitkeep
+
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ipynb_checkpoints/
+.DS_Store
