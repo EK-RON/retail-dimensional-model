@@ -1,0 +1,22 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: pip install duckdb pandas pyyaml pytest
+      - name: Build the warehouse over synthetic data and assert every expectation
+        run: pytest -q
+      # No network and no 23 MB workbook: tests/test_models.py builds the whole
+      # DAG over ~25 hand-written rows and runs all 63 quality expectations.
