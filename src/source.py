@@ -55,6 +55,10 @@ def to_parquet(force: bool = False):
     path = download(force=force)
     logger.info("Parsing workbook (~1 minute)")
     frame = pd.read_excel(path, dtype={"InvoiceNo": str, "StockCode": str})
+    # One row has a numeric description (a stock code typed into the name
+    # field), which makes the column mixed-type and breaks the Parquet writer.
+    # Landing is not the place to judge that value, only to give it a type.
+    frame["Description"] = frame["Description"].astype("string")
     frame.to_parquet(config.RAW_PARQUET, index=False)
     logger.info("Landed %s rows as Parquet", f"{len(frame):,}")
     return config.RAW_PARQUET
