@@ -11,9 +11,23 @@
 -- the marts. This layer only decides what the row *is*.
 
 WITH deduplicated AS (
-    -- Rows identical on all eight columns, timestamp included, cannot be two
-    -- separate events. 5,268 of them; the only rows this project deletes.
-    SELECT DISTINCT * FROM {{ source('raw') }}
+    -- Deduplication is on the *business key*, not on every column.
+    --
+    -- `SELECT DISTINCT *` looks equivalent and is not: this catalogue was
+    -- renamed mid-year, so the same line can appear twice with two different
+    -- descriptions ('SPOTTY BUNTING' and 'BUNTING , SPOTTY'; stock code 23203
+    -- carries four names including a typo). Those rows survive DISTINCT while
+    -- being the same event. The description is an attribute of the product,
+    -- not part of the transaction's identity, so it is excluded from the key.
+    --
+    -- A data quality test found this: `no_exact_duplicate_rows` failed on two
+    -- rows after the naive version of this model. See tests/schema_tests.yml.
+    SELECT * FROM {{ source('raw') }}
+    QUALIFY row_number() OVER (
+        PARTITION BY invoice_no, stock_code, quantity, invoice_date,
+                     unit_price, customer_id, country
+        ORDER BY description NULLS LAST
+    ) = 1
 ),
 
 typed AS (

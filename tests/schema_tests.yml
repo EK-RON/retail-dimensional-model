@@ -1,0 +1,212 @@
+# Data quality expectations, declared once and compiled to SQL by src/quality.py.
+#
+# These are contracts, not opinions. If a test here fails, something upstream
+# changed and every dashboard built on this warehouse is now wrong.
+
+models:
+  # --------------------------------------------------------------------- #
+  - name: stg_transactions
+    columns:
+      - name: invoice_no
+        tests: [not_null]
+      - name: stock_code
+        tests: [not_null]
+      - name: description
+        tests: [not_null]          # imputed or 'UNKNOWN', never missing
+      - name: invoice_date
+        tests: [not_null]
+      - name: line_type
+        tests:
+          - not_null
+          - accepted_values:
+              [product, shipping, fee, discount, sample, donation,
+               voucher, internal, adjustment]
+    assertions:
+      - name: no_exact_duplicate_rows
+        sql: |
+          SELECT invoice_no, stock_code, quantity, invoice_date, unit_price
+          FROM stg_transactions
+          GROUP BY ALL HAVING count(*) > 1
+      - name: cancellations_always_have_negative_quantity
+        sql: SELECT * FROM stg_transactions WHERE is_cancellation AND quantity > 0
+      - name: line_revenue_matches_quantity_times_price
+        sql: |
+          SELECT * FROM stg_transactions
+          WHERE abs(line_revenue - round(quantity * unit_price, 2)) > 0.011
+
+  # --------------------------------------------------------------------- #
+  - name: dim_customer
+    columns:
+      - name: customer_key
+        tests: [not_null, unique]
+    assertions:
+      - name: unknown_member_exists
+        # The guest member must exist, or 25% of facts lose their join.
+        sql: SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM dim_customer WHERE customer_key = -1)
+      - name: tenure_is_never_negative
+        sql: SELECT * FROM dim_customer WHERE tenure_days < 0
+
+  - name: dim_product
+    columns:
+      - name: product_key
+        tests: [not_null, unique]
+      - name: stock_code
+        tests: [not_null, unique]
+      - name: price_band
+        tests:
+          - accepted_values: [budget, standard, premium, "high value"]
+
+  - name: dim_date
+    columns:
+      - name: date_key
+        tests: [not_null, unique]
+      - name: date_day
+        tests: [not_null, unique]
+    assertions:
+      - name: calendar_has_no_gaps
+        # A generated calendar must be continuous; a gap means the generator
+        # was replaced by SELECT DISTINCT somewhere.
+        sql: |
+          SELECT date_day FROM (
+            SELECT date_day,
+                   lead(date_day) OVER (ORDER BY date_day) AS next_day
+            FROM dim_date
+          ) WHERE date_diff('day', date_day, next_day) <> 1
+
+  - name: dim_country
+    columns:
+      - name: country_key
+        tests: [not_null, unique]
+      - name: country
+        tests: [not_null, unique]
+
+  - name: dim_product_price_scd2
+    columns:
+      - name: price_version_key
+        tests: [not_null, unique]
+      - name: unit_price
+        tests: [positive]
+    assertions:
+      - name: exactly_one_current_version_per_product
+        sql: |
+          SELECT stock_code FROM dim_product_price_scd2
+          WHERE is_current GROUP BY stock_code HAVING count(*) <> 1
+      - name: validity_windows_do_not_overlap
+        # The defining property of a Type 2 dimension: for any product and any
+        # date, at most one version is valid.
+        sql: |
+          SELECT a.stock_code
+          FROM dim_product_price_scd2 a
+          JOIN dim_product_price_scd2 b
+            ON a.stock_code = b.stock_code
+           AND a.price_version_key < b.price_version_key
+           AND a.valid_from <= b.valid_to
+           AND b.valid_from <= a.valid_to
+      - name: valid_to_is_never_before_valid_from
+        sql: SELECT * FROM dim_product_price_scd2 WHERE valid_to < valid_from
+
+  # --------------------------------------------------------------------- #
+  - name: fct_sales
+    columns:
+      - name: sales_key
+        tests: [not_null, unique]
+      - name: date_key
+        tests:
+          - not_null
+          - relationships: {to: dim_date, field: date_key}
+      - name: customer_key
+        tests:
+          - not_null
+          - relationships: {to: dim_customer, field: customer_key}
+      - name: product_key
+        tests:
+          - relationships: {to: dim_product, field: product_key}
+      - name: country_key
+        tests:
+          - not_null
+          - relationships: {to: dim_country, field: country_key}
+    assertions:
+      - name: guest_rows_use_the_unknown_member
+        sql: SELECT * FROM fct_sales WHERE is_guest AND customer_key <> -1
+      - name: valid_sales_are_never_cancellations
+        sql: SELECT * FROM fct_sales WHERE is_valid_sale AND is_cancellation
+      - name: every_product_line_has_a_product_key
+        sql: SELECT * FROM fct_sales WHERE line_type = 'product' AND product_key IS NULL
+
+  - name: fct_orders
+    columns:
+      - name: order_key
+        tests: [not_null, unique]
+      - name: invoice_no
+        tests: [not_null, unique]
+      - name: customer_key
+        tests:
+          - relationships: {to: dim_customer, field: customer_key}
+
+  # --------------------------------------------------------------------- #
+  - name: agg_customer_rfm
+    columns:
+      - name: customer_key
+        tests: [not_null, unique]
+      - name: segment
+        tests:
+          - accepted_values:
+              [Champions, Loyal, "New / Promising", "At risk",
+               Hibernating, "Needs attention"]
+    assertions:
+      - name: guests_are_excluded_from_rfm
+        sql: SELECT * FROM agg_customer_rfm WHERE customer_key = -1
+      - name: scores_stay_within_one_to_five
+        sql: |
+          SELECT * FROM agg_customer_rfm
+          WHERE r_score NOT BETWEEN 1 AND 5
+             OR f_score NOT BETWEEN 1 AND 5
+             OR m_score NOT BETWEEN 1 AND 5
+
+  - name: agg_cohort_retention
+    assertions:
+      - name: retention_never_exceeds_one_hundred_percent
+        sql: SELECT * FROM agg_cohort_retention WHERE retention_pct > 100
+      - name: month_zero_is_always_full_retention
+        sql: SELECT * FROM agg_cohort_retention WHERE month_index = 0 AND retention_pct <> 100
+
+# ------------------------------------------------------------------------- #
+# Cross-model reconciliation: the warehouse must agree with itself and with
+# the source. These are the tests that catch a broken join, and they are the
+# reason a fan-trap cannot reach a dashboard unnoticed.
+reconciliations:
+  - name: fact_revenue_matches_staging
+    model: fct_sales
+    left:  SELECT sum(line_revenue) FROM fct_sales
+    right: SELECT sum(line_revenue) FROM stg_transactions
+    tolerance: 0.01
+
+  - name: fact_row_count_matches_staging
+    model: fct_sales
+    left:  SELECT count(*) FROM fct_sales
+    right: SELECT count(*) FROM stg_transactions
+    tolerance: 0
+
+  - name: order_fact_matches_distinct_invoices
+    model: fct_orders
+    left:  SELECT count(*) FROM fct_orders
+    right: SELECT count(DISTINCT invoice_no) FROM stg_transactions
+    tolerance: 0
+
+  - name: monthly_revenue_matches_fact_total
+    model: agg_monthly_revenue
+    left:  SELECT sum(net_revenue) FROM agg_monthly_revenue
+    right: SELECT sum(line_revenue) FROM fct_sales WHERE line_type = 'product'
+    tolerance: 0.5
+
+  - name: order_fact_revenue_matches_line_grain
+    model: fct_orders
+    left:  SELECT sum(invoice_revenue) FROM fct_orders
+    right: SELECT sum(line_revenue) FROM fct_sales
+    tolerance: 0.5
+
+  - name: no_rows_lost_between_source_and_staging
+    model: stg_transactions
+    left:  SELECT count(*) FROM stg_transactions
+    right: SELECT count(DISTINCT (invoice_no, stock_code, quantity, invoice_date, unit_price, customer_id, country)) FROM raw_online_retail
+    tolerance: 0
